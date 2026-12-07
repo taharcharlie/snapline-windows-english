@@ -130,7 +130,7 @@ namespace Snapline
             FontFamily = Theme.Font;
             UseLayoutRounding = true;
             int knownCount = store.Items.Count + store.Notes.Count + store.Links.Count;
-            store.Changed = delegate { int count = store.Items.Count + store.Notes.Count + store.Links.Count; bool deckChanged = count != knownCount; if (count > knownCount) { first = 0; focus = 0; } knownCount = count; Render(deckChanged); };
+            store.Changed = delegate { int count = store.Items.Count + store.Notes.Count + store.Links.Count; bool deckChanged = count != knownCount; if (count > knownCount) { first = 0; focus = 0; } knownCount = count; if (quietNoteUpdate && !deckChanged) { linksStale = true; return; } Render(deckChanged); };
             store.RemarkChanged = RefreshRemark;
             canvas.MouseWheel += delegate(object sender, MouseWheelEventArgs e) { if (expanded) { WheelBy(e.Delta); e.Handled = true; } };
             SourceInitialized += Initialize;
@@ -366,8 +366,9 @@ namespace Snapline
                     catch (Exception ex) { store.Log("Auto-clear", ex); }
                 }
             }
+            WatchNotePreview();
             if (linksStale && expanded && !collapsing && !dragging && reorderSlots == null && !helpReading && Mouse.LeftButton != MouseButtonState.Pressed &&
-                (imageTip == null || !imageTip.IsOpen) && (noteTip == null || !noteTip.IsOpen)) { linksStale = false; Render(); }
+                (imageTip == null || !imageTip.IsOpen) && !NotePreviewOpen) { linksStale = false; Render(); }
             if (dialogOpen || dragging || helpReading || capturePending) return;
             var point = PointerPosition(); if (!point.HasValue) return;
             var p = point.Value;
@@ -380,7 +381,7 @@ namespace Snapline
                 if (expanded && screen.DeviceName == under.DeviceName) Collapse(false, false);
                 return;
             }
-            if ((imageTip != null && imageTip.IsOpen) || (noteTip != null && noteTip.IsOpen)) { lastInside = now; return; }
+            if ((imageTip != null && imageTip.IsOpen) || NotePreviewOpen) { lastInside = now; return; }
             if (collapsing) return;
             if (!expanded) TryRevealFromIndicator();
             bool inside = expanded && p.X >= screen.WorkingArea.Left && p.X < screen.WorkingArea.Right &&

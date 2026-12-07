@@ -54,6 +54,26 @@ namespace Snapline
             foreach (var target in Descendants((DependencyObject)shelf.Content).OfType<FrameworkElement>().Where(x => x.ToolTip is ToolTip))
                 Check(!ToolTipService.GetIsEnabled(target), "A reflowed screenshot/memo/help popup was enabled before all falls ended.");
         }
+        static Rect ScreenRect(FrameworkElement element)
+        {
+            element.UpdateLayout();
+            var rect = new Rect(element.PointToScreen(new Point(0, 0)), element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight)));
+            rect.Union(element.PointToScreen(new Point(element.ActualWidth, 0))); rect.Union(element.PointToScreen(new Point(0, element.ActualHeight)));
+            return rect;
+        }
+        static Grid NoteCard(Shelf shelf, Memo memo)
+        { return Descendants((DependencyObject)shelf.Content).OfType<Grid>().First(x => AutomationProperties.GetAutomationId(x) == "NoteCard-" + memo.Id); }
+        static List<System.Windows.Documents.Run> Boxes(TextBlock text)
+        { return text.Inlines.OfType<System.Windows.Documents.Run>().Where(x => x.Text == "\u2610 " || x.Text == "\u2611 ").ToList(); }
+        static void ClickRun(System.Windows.Documents.Run run)
+        {
+            foreach (var routed in new[] { UIElement.MouseLeftButtonDownEvent, UIElement.MouseLeftButtonUpEvent })
+            {
+                var args = new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, Environment.TickCount, System.Windows.Input.MouseButton.Left) { RoutedEvent = routed };
+                typeof(System.Windows.Input.MouseButtonEventArgs).GetProperty("ClickCount").SetValue(args, 1, null);
+                run.RaiseEvent(args);
+            }
+        }
         static Point OnCard(Shelf shelf, Shot shot, double heightFraction)
         {
             var card = Card(shelf, shot); card.UpdateLayout();
@@ -101,7 +121,8 @@ namespace Snapline
             DateTime nativeLeftAt = start;
             Point testPointer = new Point(); Shot otherShot = null;
             Shot hoverSurvivor = null, dropFirst = null, dropSecond = null;
-            Memo hoverMemo = null;
+            Memo hoverMemo = null, listMemo = null;
+            Grid listCard = null; System.Windows.Controls.Primitives.Popup listPopup = null; ScrollViewer listScroll = null; double listOffset = 0;
             ToolTip blockedPreview = null;
             bool sawOnlySecondFall = false;
             DateTime lastFallEndedAt = start;
@@ -183,7 +204,7 @@ namespace Snapline
                         var previewScroll = preview.Tag as ScrollViewer;
                         Check(previewScroll != null && ((TextBlock)previewScroll.Content).Text == shot.Remark, "Local update left stale full-preview text.");
                         report.Add("PASS: editing disables screenshot/memo/help hover popups before opening; saving retains visuals until close; hover restored afterward");
-                        Check(new Store(root).Items[0].Remark == "自动收起时，保存这句提醒 😊。", "Auto-close lost the latest input.");
+                        Check(new Store(root).Items[0].Remark == "自动收起时，保存这句提醒 😊.", "Auto-close lost the latest input.");
                         open(); phase = 45;
                     }
                     else if (phase == 45 && editor.IsLoaded)
@@ -207,7 +228,7 @@ namespace Snapline
                         lockFile = File.Open(Path.Combine(root, "items.json"), FileMode.Open, FileAccess.Read, FileShare.Read);
                         editor.Input.Text = "保存失败时，保留窗口里的文字。";
                         inside = false; editor.ObservePointer(false, fakeNow); fakeNow = fakeNow.AddMilliseconds(200); editor.ObservePointer(false, fakeNow);
-                        Check(editor.IsVisible && !editor.IsFading && !editor.IsDismissPending && shot.Remark == "自动收起时，保存这句提醒 😊。", "Failed auto-save closed editor or overwrote prior text.");
+                        Check(editor.IsVisible && !editor.IsFading && !editor.IsDismissPending && shot.Remark == "自动收起时，保存这句提醒 😊.", "Failed auto-save closed editor or overwrote prior text.");
                         fakeNow = fakeNow.AddSeconds(8); editor.ObservePointer(false, fakeNow);
                         Check(editor.IsVisible && editor.Input.Text.Contains("保留窗口"), "Failed save retried/closed without further interaction.");
                         lockFile.Dispose(); lockFile = null; inside = true; editor.ObservePointer(true, fakeNow);
@@ -389,8 +410,70 @@ namespace Snapline
                     {
                         Check(shelf.HoverPreviewAllowed, "Leaving the shelf during removal permanently disabled previews.");
                         var memoCard = Descendants((DependencyObject)shelf.Content).OfType<Grid>().First(x => AutomationProperties.GetAutomationId(x) == "NoteCard-" + hoverMemo.Id);
-                        Check(ToolTipService.GetIsEnabled(memoCard) && !((ToolTip)memoCard.ToolTip).IsOpen, "Pointer outside caused a stray preview or left memo disabled.");
+                        Check(ToolTipService.GetIsEnabled(memoCard) && !((ToolTip)memoCard.ToolTip).IsOpen && shelf.OpenNotePopup == null, "Pointer outside caused a stray preview or left memo disabled.");
                         store.RemoveNote(hoverMemo);
+                        listMemo = store.AddNote("Shopping\n" + String.Join("\n", Enumerable.Range(1, 30).Select(i => "[ ] item " + i)), "Mint");
+                        motionAt = DateTime.UtcNow; phase = 1340;
+                    }
+                    else if (phase == 1340 && (DateTime.UtcNow-motionAt).TotalMilliseconds > 1500) // Once the newly hung card has settled.
+                    {
+                        listCard = NoteCard(shelf, listMemo);
+                        var cardRect = ScreenRect(listCard);
+                        testPointer = new Point(cardRect.Left + cardRect.Width / 2, cardRect.Top + cardRect.Height / 2);
+                        ((ToolTip)listCard.ToolTip).IsOpen = true; // The tooltip service deciding the pointer has rested on the card.
+                        motionAt = DateTime.UtcNow; phase = 135;
+                    }
+                    else if (phase == 135 && (DateTime.UtcNow-motionAt).TotalMilliseconds > 200)
+                    {
+                        listPopup = shelf.OpenNotePopup;
+                        Check(listPopup != null && !((ToolTip)listCard.ToolTip).IsOpen, "Resting on a note did not open its full-note popup, or showed the empty trigger tooltip.");
+                        listScroll = Descendants(listPopup.Child).OfType<ScrollViewer>().First(x => AutomationProperties.GetAutomationId(x) == "NotePreviewScroll");
+                        var hint = Descendants(listPopup.Child).OfType<TextBlock>().First(x => AutomationProperties.GetAutomationId(x) == "NotePreviewHint");
+                        Check(Descendants(listPopup.Child).OfType<TextBlock>().First(x => AutomationProperties.GetAutomationId(x) == "NotePreviewTitle").Text == "Shopping" &&
+                            Descendants(listCard).OfType<TextBlock>().First(x => AutomationProperties.GetAutomationId(x) == "NoteHeading").Text == "Shopping", "The note's first line is not its header on the card and in the preview.");
+                        Check(listScroll.ScrollableHeight > 1 && hint.Text.Contains("Click a box to tick it") && hint.Text.Contains("Scroll for more"), "Long to-do preview does not scroll or hint at ticking and scrolling: " + hint.Text);
+                        Rect cardRect = ScreenRect(listCard), sheet = ScreenRect((FrameworkElement)listPopup.Child);
+                        Check(sheet.Top >= cardRect.Bottom - 2, "Preview is not below its card: card=" + cardRect + " sheet=" + sheet);
+                        testPointer = new Point(cardRect.Left + cardRect.Width / 2, (cardRect.Bottom + sheet.Top) / 2 + 1); // In the gap between them.
+                        motionAt = DateTime.UtcNow; phase = 136;
+                    }
+                    else if (phase == 136 && (DateTime.UtcNow-motionAt).TotalMilliseconds > 500)
+                    {
+                        Check(Object.ReferenceEquals(shelf.OpenNotePopup, listPopup), "Preview closed while the pointer crossed the gap from card to preview.");
+                        var sheet = ScreenRect((FrameworkElement)listPopup.Child);
+                        testPointer = new Point(sheet.Left + sheet.Width / 2, sheet.Top + sheet.Height / 2);
+                        motionAt = DateTime.UtcNow; phase = 137;
+                    }
+                    else if (phase == 137 && (DateTime.UtcNow-motionAt).TotalMilliseconds > 1000)
+                    {
+                        Check(Object.ReferenceEquals(shelf.OpenNotePopup, listPopup) && shelf.Expanded && !shelf.Collapsing, "Preview or line closed while the pointer rested on the preview.");
+                        listScroll.ScrollToVerticalOffset(220); listScroll.UpdateLayout(); listOffset = listScroll.VerticalOffset;
+                        var text = (TextBlock)listScroll.Content; var boxes = Boxes(text);
+                        Check(listOffset > 100 && boxes.Count == 30, "Long note preview did not scroll or draw its 30 boxes.");
+                        ClickRun(boxes[19]);
+                        Check(listMemo.Text.Split('\n')[20] == "[x] item 20" && new Store(root).Notes.First(x => x.Id == listMemo.Id).Text.Split('\n')[20] == "[x] item 20", "Ticking in the preview did not save the 20th box.");
+                        listScroll.UpdateLayout();
+                        Check(Object.ReferenceEquals(shelf.OpenNotePopup, listPopup) && Object.ReferenceEquals(NoteCard(shelf, listMemo), listCard), "Ticking in the preview closed it or redrew the line under it.");
+                        Check(Boxes(text)[19].Text == "\u2611 " && Boxes(text).Count(x => x.Text == "\u2611 ") == 1, "Preview did not redraw the ticked box in place.");
+                        Check(Math.Abs(listScroll.VerticalOffset - listOffset) < 1, "Ticking jumped the preview's scroll position.");
+                        ClickRun(Boxes(text)[19]);
+                        Check(listMemo.Text.Split('\n')[20] == "[ ] item 20" && Object.ReferenceEquals(shelf.OpenNotePopup, listPopup), "Unticking in the preview failed.");
+                        // Off both card and preview, but still within the open line, so only the preview's own rule closes it.
+                        var cardRect = ScreenRect(listCard); var area = System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(shelf).Handle).WorkingArea;
+                        testPointer = new Point(cardRect.Left - area.Left > area.Right - cardRect.Right ? cardRect.Left - 300 : cardRect.Right + 300, cardRect.Top + 4);
+                        motionAt = DateTime.UtcNow; phase = 138;
+                    }
+                    else if (phase == 138 && (DateTime.UtcNow-motionAt).TotalMilliseconds > 400)
+                    {
+                        Check(Object.ReferenceEquals(shelf.OpenNotePopup, listPopup), "Preview closed at once after the pointer slipped off it; it should forgive a moment.");
+                        motionAt = DateTime.UtcNow; phase = 139;
+                    }
+                    else if (phase == 139 && (DateTime.UtcNow-motionAt).TotalMilliseconds > 900)
+                    {
+                        Check(shelf.OpenNotePopup == null && !listPopup.IsOpen, "Preview stayed open after the pointer left card and preview.");
+                        Check(!Object.ReferenceEquals(NoteCard(shelf, listMemo), listCard), "The line was not redrawn once the preview closed.");
+                        report.Add("PASS: full-note preview stays open across the gap and while the pointer is on it; its boxes tick and untick in place without closing it, moving its scroll or redrawing the line; it closes after a short grace once the pointer leaves, then the line redraws");
+                        store.RemoveNote(listMemo);
                         store.Add(Program.Demo("SLIDE UP", "晾台向上收回屏幕。", "#315B75"), "收起测试");
                         shelf.ToggleFromTray(); motionAt = DateTime.UtcNow; phase = 14;
                     }

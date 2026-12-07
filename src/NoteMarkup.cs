@@ -54,6 +54,33 @@ namespace Snapline
             lines[lineIndex] = lines[lineIndex].Substring(0, box + 1) + (state == 1 ? "x" : " ") + lines[lineIndex].Substring(box + 2);
             return String.Join("\n", lines);
         }
+        // The note's header: its first line, shown as the subject on the card and in the preview, when more text follows it.
+        // Not for a note that opens with a to-do or is a calculation, nor a note of one line. Returns null then, with the
+        // whole text as "body". Otherwise "body" is the text below the header (blank lines after it dropped), and "skipped"
+        // counts the lines removed, so a box in the body on line n is line n + skipped of the note.
+        internal static string Heading(string text, out string body, out int skipped)
+        {
+            body = text ?? ""; skipped = 0;
+            if (NoteMath.ModeOf(body) != NoteMath.Mode.None) return null;
+            string[] lines = body.Replace("\r\n", "\n").Split('\n');
+            string rest;
+            if (lines[0].Trim().Length == 0 || Todo(lines[0], out rest) != 0) return null;
+            int first = 1;
+            while (first < lines.Length && lines[first].Trim().Length == 0) first++;
+            if (first >= lines.Length) return null;
+            skipped = first;
+            body = String.Join("\n", lines, first, lines.Length - first);
+            return Plain(lines[0]).Trim();
+        }
+        // A note's header text block, bold in whichever font the notes use.
+        internal static TextBlock HeadingText(string heading, double size, string color)
+        {
+            var block = MemoTheme.Text(heading, size, color);
+            block.FontWeight = FontWeights.Bold;
+            if (Theme.FontBase == "Barlow Condensed") block.FontFamily = BarlowBold;
+            block.TextTrimming = TextTrimming.CharacterEllipsis;
+            return block;
+        }
         // The text without bold, italic and underline marks, for copying into other programs. To-do boxes stay.
         internal static string Plain(string text)
         {

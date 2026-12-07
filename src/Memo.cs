@@ -563,6 +563,18 @@ namespace Snapline
                 keepUntil = DateTime.Now.AddSeconds(3); lastInside = DateTime.Now; Reveal(); Render();
             }
         }
+        static string NoteHeading(string text)
+        {
+            string body; int skipped;
+            return NoteMarkup.Heading(text, out body, out skipped);
+        }
+        // Draws the note below its header. A click on a box reports the line of the whole note, header included.
+        static void FillNoteBody(TextBlock block, string text, string accent, Action<int> toggle)
+        {
+            string body; int skipped;
+            NoteMarkup.Heading(text, out body, out skipped);
+            NoteMarkup.Fill(block, body, accent, toggle == null ? null : (Action<int>)delegate(int line) { toggle(line + skipped); });
+        }
         void CopyNote(Memo note)
         {
             // A calculation note copies with its results filled in; others without their bold, italic and underline marks.
@@ -575,36 +587,135 @@ namespace Snapline
             // No confirmation dialog: the removal can be undone from the notice on the line.
             CloseNotePreview(); RemoveWithUndo(note);
         }
+        // The full note is a popup the pointer can move onto, not a tooltip: there its boxes tick and a long note scrolls.
+        // It closes once the pointer has been off the card, the preview and the gap between them for a moment (WatchNotePreview).
+        System.Windows.Controls.Primitives.Popup notePopup;
+        FrameworkElement notePopupCard, notePreviewRefused;
+        DateTime notePopupLeftAt; bool notePopupReached, quietNoteUpdate;
+        const int NotePreviewGraceMs = 300, NotePreviewReachedGraceMs = 700;
+        internal System.Windows.Controls.Primitives.Popup OpenNotePopup { get { return notePopup != null && notePopup.IsOpen ? notePopup : null; } }
+        bool NotePreviewOpen { get { return (noteTip != null && noteTip.IsOpen) || (notePopup != null && notePopup.IsOpen); } }
         void CloseNotePreview()
         {
             var current = noteTip; noteTip = null;
             if (current != null) current.IsOpen = false;
+            var popup = notePopup; notePopup = null; notePopupCard = null;
+            if (popup != null) popup.IsOpen = false;
         }
-        ToolTip NotePopup(Memo note, FrameworkElement target)
+        void OpenNotePreview(System.Windows.Controls.Primitives.Popup popup, FrameworkElement card)
+        {
+            if (!HoverPreviewAllowed || Mouse.LeftButton == MouseButtonState.Pressed || Object.ReferenceEquals(card, notePreviewRefused)) return;
+            if (Object.ReferenceEquals(notePopup, popup) && popup.IsOpen) return;
+            CloseNotePreview(); CloseImagePreview(); if (helpTip != null) helpTip.IsOpen = false;
+            notePopup = popup; notePopupCard = card; notePopupReached = false; notePopupLeftAt = DateTime.MinValue;
+            popup.IsOpen = true;
+            if (!popup.IsOpen && Object.ReferenceEquals(notePopup, popup)) { notePopup = null; notePopupCard = null; }
+        }
+        static Rect ScreenBounds(FrameworkElement element)
+        {
+            if (element == null || !element.IsVisible || PresentationSource.FromVisual(element) == null) return Rect.Empty;
+            var bounds = new Rect(element.PointToScreen(new Point(0, 0)), element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight)));
+            bounds.Union(element.PointToScreen(new Point(element.ActualWidth, 0))); bounds.Union(element.PointToScreen(new Point(0, element.ActualHeight)));
+            return bounds;
+        }
+        // From the shelf's tick: the preview stays while the pointer is on the card, on the preview or crossing between them.
+        // Once the pointer has reached the preview, a slip off its edge is forgiven for a little longer.
+        void WatchNotePreview()
+        {
+            var popup = notePopup;
+            if (popup == null) return;
+            if (!popup.IsOpen) { notePopup = null; notePopupCard = null; return; }
+            if (!HoverPreviewAllowed || notePopupCard == null || !notePopupCard.IsVisible) { CloseNotePreview(); return; }
+            var point = PointerPosition();
+            Rect card = ScreenBounds(notePopupCard), sheet = ScreenBounds(popup.Child as FrameworkElement);
+            bool onSheet = false, near = false;
+            if (point.HasValue && !card.IsEmpty)
+            {
+                var p = new Point(point.Value.X, point.Value.Y);
+                onSheet = !sheet.IsEmpty && sheet.Contains(p);
+                var between = sheet.IsEmpty ? card : new Rect(new Point(card.Left, Math.Min(card.Top, sheet.Top)), new Point(card.Right, Math.Max(card.Bottom, sheet.Bottom)));
+                near = onSheet || card.Contains(p) || between.Contains(p);
+            }
+            if (onSheet) notePopupReached = true;
+            DateTime now = DateTime.Now;
+            if (near) { notePopupLeftAt = DateTime.MinValue; return; }
+            if (notePopupLeftAt == DateTime.MinValue) { notePopupLeftAt = now; return; }
+            if ((now - notePopupLeftAt).TotalMilliseconds >= (notePopupReached ? NotePreviewReachedGraceMs : NotePreviewGraceMs)) CloseNotePreview();
+        }
+        System.Windows.Controls.Primitives.Popup NotePopup(Memo note, FrameworkElement target, Action refreshCard)
         {
             double scale = CardScale;
             double maxHeight = Math.Max(90, Math.Min(440 * scale, screen.WorkingArea.Height / Dpi() - 315 - CardDrop));
             double width = Math.Max(200, Math.Min(360 * scale, screen.WorkingArea.Width / Dpi() - 60));
+            string accent = MemoTheme.Accent(note.Color);
             var content = new StackPanel { Width = width };
-            var title = MemoTheme.Text("Note", 13 * scale, MemoTheme.Accent(note.Color)); title.Margin = new Thickness(0, 0, 0, 12); content.Children.Add(title);
+            // The header stays above the scrolling text, so the subject is in view however far down the list goes.
+            string heading = NoteHeading(note.Text);
+            var title = heading == null ? MemoTheme.Text("Note", 13 * scale, accent) : NoteMarkup.HeadingText(heading, 16 * scale, Theme.Light);
+            title.TextTrimming = TextTrimming.None; title.TextWrapping = TextWrapping.Wrap; title.Margin = new Thickness(0, 0, 0, 12); content.Children.Add(title);
+            System.Windows.Automation.AutomationProperties.SetAutomationId(title, "NotePreviewTitle");
             var picture = new Image { MaxHeight = 230 * scale, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 12), Visibility = Visibility.Collapsed };
             content.Children.Add(picture);
             var text = MemoTheme.Text(String.IsNullOrWhiteSpace(note.Text) ? "Empty. Double-click to write something." : note.Text, 14 * scale, Theme.Light);
             text.TextWrapping = TextWrapping.Wrap; text.LineHeight = Math.Round(23 * scale);
-            if (!String.IsNullOrWhiteSpace(note.Text)) NoteMarkup.Fill(text, note.Text, MemoTheme.Accent(note.Color), null);
-            var scroll = new ScrollViewer { Content = text, MaxHeight = maxHeight, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            var scroll = new ScrollViewer { Content = text, MaxHeight = maxHeight, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
+            System.Windows.Automation.AutomationProperties.SetAutomationId(scroll, "NotePreviewScroll");
             content.Children.Add(scroll);
-            content.Children.Add(new TextBlock { Text = "Click to copy · Double-click to edit", FontSize = Theme.Size(11 * scale), Foreground = MemoTheme.Brush(Theme.Text), Margin = new Thickness(0, 13, 0, 0) });
-            var tip = new ToolTip { Content = new Border { Child = content, Padding = new Thickness(18), CornerRadius = Theme.Radius(9), Background = MemoTheme.Paper(note.Color),
-                    BorderBrush = MemoTheme.Brush(MemoTheme.Edge(note.Color)), BorderThickness = new Thickness(1) },
-                Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0), HasDropShadow = true,
+            var hint = new TextBlock { FontSize = Theme.Size(11 * scale), Foreground = MemoTheme.Brush(Theme.Text), Margin = new Thickness(0, 13, 0, 0), TextWrapping = TextWrapping.Wrap };
+            System.Windows.Automation.AutomationProperties.SetAutomationId(hint, "NotePreviewHint");
+            content.Children.Add(hint);
+            // The hint says what this preview offers now: ticking when there are boxes, scrolling when the note runs on.
+            Action showHint = delegate
+            {
+                bool boxes = NoteMath.ModeOf(note.Text) == NoteMath.Mode.None && NoteMarkup.HasTodo(note.Text);
+                var parts = new List<string> { boxes ? "Click a box to tick it" : "Click the card to copy" };
+                if (scroll.Visibility == Visibility.Visible && scroll.ScrollableHeight > 1) parts.Add("Scroll for more");
+                parts.Add("Double-click the card to edit");
+                hint.Text = String.Join(" · ", parts);
+            };
+            Action<int> tick = null;
+            tick = delegate(int line)
+            {
+                if (!store.Notes.Contains(note)) return;
+                try
+                {
+                    // Saved without redrawing the line, which would take the preview away; the line redraws once it closes.
+                    quietNoteUpdate = true;
+                    try { store.UpdateNote(note, NoteMarkup.Toggle(note.Text, line), note.Color); }
+                    finally { quietNoteUpdate = false; }
+                    keepUntil = DateTime.Now.AddSeconds(3);
+                }
+                catch (Exception ex) { store.Log("Tick to-do", ex); Notify("Could not save that. Try again shortly."); return; }
+                FillNoteBody(text, note.Text, accent, tick);
+                if (refreshCard != null) refreshCard();
+                showHint();
+            };
+            if (!String.IsNullOrWhiteSpace(note.Text)) FillNoteBody(text, note.Text, accent, tick);
+            scroll.ScrollChanged += delegate { showHint(); };
+            showHint();
+            // The shadow sits on its own layer, so the text keeps its sharp rendering; the margin leaves it room inside the popup.
+            const double shade = 10;
+            var sheet = new Border { Child = content, Padding = new Thickness(18), CornerRadius = Theme.Radius(9), Background = MemoTheme.Paper(note.Color),
+                BorderBrush = MemoTheme.Brush(MemoTheme.Edge(note.Color)), BorderThickness = new Thickness(1) };
+            System.Windows.Automation.AutomationProperties.SetName(sheet, "Full note");
+            var frame = new Grid { Margin = new Thickness(shade) };
+            frame.Children.Add(new Border { CornerRadius = Theme.Radius(9), Background = MemoTheme.Paper(note.Color),
+                Effect = new DropShadowEffect { Color = MemoTheme.Hex(Theme.Shadow), Opacity = 0.3, ShadowDepth = 3, BlurRadius = 10 } });
+            frame.Children.Add(sheet);
+            System.Windows.Documents.TextElement.SetFontFamily(frame, FontFamily);
+            var tip = new System.Windows.Controls.Primitives.Popup { Child = frame, AllowsTransparency = true, StaysOpen = true, Focusable = false,
                 Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom, PlacementTarget = target,
-                HorizontalOffset = (target.Width - width - 38) / 2, VerticalOffset = 10, FontFamily = FontFamily };
-            System.Windows.Automation.AutomationProperties.SetName(tip, "Full note");
+                HorizontalOffset = (target.Width - width - 38) / 2 - shade, VerticalOffset = 10 - shade };
             tip.Opened += delegate
             {
                 if (!HoverPreviewAllowed || !store.Notes.Contains(note)) { tip.IsOpen = false; return; }
-                CloseNotePreview(); CloseImagePreview(); if (helpTip != null) helpTip.IsOpen = false; noteTip = tip;
+                // Like the line itself, the preview never takes activation or keyboard focus from the app being typed in.
+                var source = PresentationSource.FromVisual(frame) as System.Windows.Interop.HwndSource;
+                if (source != null)
+                {
+                    Native.SetWindowLong(source.Handle, -20, Native.GetWindowLong(source.Handle, -20) | 0x08000000);
+                    source.RemoveHook(NoActivateHook); source.AddHook(NoActivateHook);
+                }
                 string file = store.NotePicturePath(note);
                 if (file != null && picture.Source == null)
                 {
@@ -621,9 +732,20 @@ namespace Snapline
                     }
                     catch (Exception ex) { store.Log("Show note picture", ex); }
                 }
+                showHint();
             };
-            tip.Closed += delegate { picture.Source = null; if (Object.ReferenceEquals(noteTip, tip)) noteTip = null; lastInside = DateTime.Now; };
+            tip.Closed += delegate
+            {
+                picture.Source = null;
+                if (Object.ReferenceEquals(notePopup, tip)) { notePopup = null; notePopupCard = null; }
+                lastInside = DateTime.Now;
+            };
             return tip;
+        }
+        static IntPtr NoActivateHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == Native.MouseActivate) { handled = true; return new IntPtr(3); } // MA_NOACTIVATE
+            return IntPtr.Zero;
         }
         // The picture of a note on its own, large. Shown while the pointer is on the picture part of a card that also has text.
         ToolTip NotePicturePopup(Memo note, FrameworkElement card, System.Windows.Media.Imaging.BitmapSource thumb)
@@ -676,19 +798,31 @@ namespace Snapline
             details.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             details.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             details.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            var header = new Grid(); header.Children.Add(MemoTheme.Text("Note", 12 * scale, Theme.Mid));
-            var date = MemoTheme.Text(note.Created.ToString("MMM d"), 12 * scale, Theme.Dim); date.HorizontalAlignment = HorizontalAlignment.Right; header.Children.Add(date);
+            // The first line, when it names the note, is its header; otherwise the card says "Note" as before.
+            string heading = NoteHeading(note.Text);
+            var header = new Grid();
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var label = heading == null ? MemoTheme.Text("Note", 12 * scale, Theme.Mid) : NoteMarkup.HeadingText(heading, 14 * scale, Theme.Light);
+            label.VerticalAlignment = VerticalAlignment.Center; label.Margin = new Thickness(0, 0, 8 * scale, 0);
+            System.Windows.Automation.AutomationProperties.SetAutomationId(label, "NoteHeading");
+            header.Children.Add(label);
+            var date = MemoTheme.Text(note.Created.ToString("MMM d"), 12 * scale, Theme.Dim); date.HorizontalAlignment = HorizontalAlignment.Right; date.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(date, 1); header.Children.Add(date);
             details.Children.Add(header);
             var body = MemoTheme.Text(String.IsNullOrWhiteSpace(note.Text) ? "Double-click to write…" : note.Text, 15 * scale, Theme.Light);
             body.TextWrapping = TextWrapping.Wrap; body.TextTrimming = TextTrimming.CharacterEllipsis; body.LineHeight = Math.Round(22 * scale);
             body.Margin = new Thickness(0, 9 * scale, 0, 5 * scale); body.ClipToBounds = true;
+            Action<int> cardTick = delegate(int line)
+            {
+                try { store.UpdateNote(note, NoteMarkup.Toggle(note.Text, line), note.Color); keepUntil = DateTime.Now.AddSeconds(3); }
+                catch (Exception ex) { store.Log("Tick to-do", ex); Notify("Could not save that. Try again shortly."); }
+            };
+            // A tick in the preview redraws the card's text in place, so the card agrees with it while the preview stays open.
+            Action refreshCard = delegate { if (!String.IsNullOrWhiteSpace(note.Text)) FillNoteBody(body, note.Text, MemoTheme.Accent(note.Color), cardTick); };
             if (!String.IsNullOrWhiteSpace(note.Text))
             {
-                NoteMarkup.Fill(body, note.Text, MemoTheme.Accent(note.Color), delegate(int line)
-                {
-                    try { store.UpdateNote(note, NoteMarkup.Toggle(note.Text, line), note.Color); keepUntil = DateTime.Now.AddSeconds(3); }
-                    catch (Exception ex) { store.Log("Tick to-do", ex); Notify("Could not save that. Try again shortly."); }
-                });
+                FillNoteBody(body, note.Text, MemoTheme.Accent(note.Color), cardTick);
                 // The boxes are the only part of the text that takes clicks; everything else falls through to the card.
                 if (NoteMarkup.HasTodo(note.Text)) details.IsHitTestVisible = true;
             }
@@ -731,12 +865,22 @@ namespace Snapline
             menu.Items.Add(Item(note.Kept ? "Stop keeping" : "Keep on the line", delegate { ToggleKeep(note); }));
             menu.Items.Add(new Separator()); menu.Items.Add(Item("Delete note", delegate { DeleteNote(note); }));
             menu.Opened += delegate { CloseNotePreview(); dialogOpen = true; }; menu.Closed += delegate { dialogOpen = false; lastInside = DateTime.Now; }; grid.ContextMenu = menu;
-            grid.ToolTip = NotePopup(note, grid); ToolTipService.SetInitialShowDelay(grid, Tuning.PreviewDelay(store.Settings, 280)); ToolTipService.SetBetweenShowDelay(grid, 100); ToolTipService.SetShowDuration(grid, 60000);
-            RegisterHoverPreview(grid);
+            // The tooltip service still decides when the pointer has rested on the card (its delay, and the pauses during removals and
+            // editing), but the empty tooltip itself never shows: the full note opens in its own popup instead.
+            var preview = NotePopup(note, grid, refreshCard);
+            Action openPreview = delegate { OpenNotePreview(preview, grid); };
+            var rest = new ToolTip { Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0), HasDropShadow = false };
+            rest.Opened += delegate { rest.IsOpen = false; openPreview(); };
+            grid.ToolTip = rest; ToolTipService.SetInitialShowDelay(grid, Tuning.PreviewDelay(store.Settings, 280)); ToolTipService.SetBetweenShowDelay(grid, 100); ToolTipService.SetShowDuration(grid, 60000);
+            RegisterHoverPreview(grid, openPreview);
+            grid.ToolTipOpening += delegate(object sender, ToolTipEventArgs e) { e.Handled = true; openPreview(); };
+            // A press on the card closes its preview, as it closed the tooltip, and it stays closed until the pointer comes back.
+            grid.PreviewMouseDown += delegate { if (Object.ReferenceEquals(notePopupCard, grid)) CloseNotePreview(); notePreviewRefused = grid; };
             var breeze = new DoubleAnimation(lean - 0.45, lean + 0.45, TimeSpan.FromSeconds(4.4 + index * 0.2)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
             Timeline.SetDesiredFrameRate(breeze, 24); RegisterHangingMotion(grid, swing, breeze);
             grid.MouseEnter += delegate { if (hoverEffectsPaused) return; remove.IsHitTestVisible = true; remove.Opacity = 1; SetHangingAnimation(swing, new DoubleAnimation(0, TimeSpan.FromMilliseconds(180))); };
-            grid.MouseLeave += delegate { CloseNotePreview(); if (hoverEffectsPaused) return; remove.IsHitTestVisible = false; remove.Opacity = 0; SetHangingAnimation(swing, breeze); };
+            // Leaving the card does not close its preview at once: the pointer may be on its way to it (WatchNotePreview).
+            grid.MouseLeave += delegate { if (Object.ReferenceEquals(notePreviewRefused, grid)) notePreviewRefused = null; if (hoverEffectsPaused) return; remove.IsHitTestVisible = false; remove.Opacity = 0; SetHangingAnimation(swing, breeze); };
             Place(grid, center - width / 2, y);
         }
     }
@@ -794,6 +938,14 @@ namespace Snapline
                 && NoteMarkup.Todo("[y] no", out rest) == 0 && NoteMarkup.Todo("[ ]tight", out rest) == 0 && NoteMarkup.Todo("text [ ] later", out rest) == 0, "To-do lines recognised");
             Check(NoteMarkup.Toggle("a\r\n[ ] b\r\n- [x] c", 1) == "a\r\n[x] b\r\n- [x] c" && NoteMarkup.Toggle("a\n[ ] b\n- [x] c", 2) == "a\n[ ] b\n- [ ] c" && NoteMarkup.Toggle("a\n[ ] b", 0) == "a\n[ ] b" && NoteMarkup.Toggle("x", 9) == "x", "Ticking changes one box only");
             Check(NoteMarkup.Plain("**bold** and *it* and __un__, 2*3*4, a_b__c, [x] **done**") == "bold and it and un, 2*3*4, a_b__c, [x] done" && NoteMarkup.Plain("** spaced **") == "** spaced **" && NoteMarkup.Plain(body) == body, "Marks stripped for copying, other text untouched");
+            string headed; int skippedLines;
+            Check(NoteMarkup.Heading("Shopping\r\n\r\n[ ] milk\r\n[x] eggs", out headed, out skippedLines) == "Shopping" && headed == "[ ] milk\n[x] eggs" && skippedLines == 2, "First line becomes the header; blank lines below it are skipped");
+            Check(NoteMarkup.Heading("**Plan** for Friday\nbring camera", out headed, out skippedLines) == "Plan for Friday" && skippedLines == 1, "Header drops the bold marks");
+            Check(NoteMarkup.Heading("one line only", out headed, out skippedLines) == null && headed == "one line only" && skippedLines == 0, "A one-line note has no header");
+            Check(NoteMarkup.Heading("[ ] milk\n[ ] eggs", out headed, out skippedLines) == null && NoteMarkup.Heading("\nlater", out headed, out skippedLines) == null
+                && NoteMarkup.Heading("Title\n\n", out headed, out skippedLines) == null && NoteMarkup.Heading("sum\n2\n3", out headed, out skippedLines) == null,
+                "No header for a note that opens with a to-do or a blank line, has nothing below its first line, or is a calculation");
+            report.Add("PASS: a note's first line is its header when more text follows; not for to-do, blank-start, one-line or calculation notes");
             var drawn = new TextBlock(); NoteMarkup.Fill(drawn, "**b** *i* __u__\r\n[x] one\n[ ] two", Theme.Accent, null);
             Check(drawn.Inlines.Count == 11 && drawn.Inlines.OfType<System.Windows.Documents.Run>().Count(x => x.Text == "☑ " || x.Text == "☐ ") == 2 && drawn.Inlines.OfType<System.Windows.Documents.LineBreak>().Count() == 2
                 && ((System.Windows.Documents.Span)drawn.Inlines.FirstInline).FontWeight == FontWeights.Bold, "Marks drawn as bold, italic, underline and boxes");

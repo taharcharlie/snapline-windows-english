@@ -22,6 +22,8 @@ namespace Snapline
             internal TranslateTransform Fall;  // the drop of a newly hung card, in Fun
         }
         readonly List<FrameworkElement> hoverTargets = new List<FrameworkElement>();
+        // Targets whose preview is not their tooltip (the full note is a popup) say here how to open it.
+        readonly Dictionary<FrameworkElement, Action> hoverOpeners = new Dictionary<FrameworkElement, Action>();
         readonly List<HangingMotion> hangingMotions = new List<HangingMotion>();
         bool hoverEffectsPaused;
         int removalPreviewHolds;
@@ -32,9 +34,10 @@ namespace Snapline
         bool CanShowHoverPreview { get { return expanded && !opening && !collapsing && !hoverEffectsPaused && !dialogOpen && !capturePending && !dragging && !shuttingDown; } }
         internal bool HoverPreviewAllowed { get { return CanShowHoverPreview && removalPreviewHolds == 0 && !previewResumePending; } }
         bool HoverServiceEnabled { get { return !hoverEffectsPaused && removalPreviewHolds == 0 && !previewResumePending && !shuttingDown; } }
-        void RegisterHoverPreview(FrameworkElement target)
+        void RegisterHoverPreview(FrameworkElement target, Action open = null)
         {
             hoverTargets.Add(target);
+            if (open != null) hoverOpeners[target] = open;
             ToolTipService.SetIsEnabled(target, HoverServiceEnabled);
             target.ToolTipOpening += delegate(object sender, ToolTipEventArgs e) { if (!HoverPreviewAllowed) e.Handled = true; };
         }
@@ -103,6 +106,8 @@ namespace Snapline
             }
             if (DateTime.Now < previewResumeAt) return;
             CancelPreviewResume(); UpdateHoverPreviewAvailability();
+            Action open;
+            if (hoverOpeners.TryGetValue(target, out open)) { if (HoverPreviewAllowed) open(); return; }
             var tip = target.ToolTip as ToolTip;
             if (tip != null && HoverPreviewAllowed) tip.IsOpen = true;
         }
@@ -166,7 +171,7 @@ namespace Snapline
                 motion.Swing.ApplyAnimationClock(RotateTransform.AngleProperty, null);
                 if (motion.Clock != null) motion.Clock.Controller.Remove();
             }
-            hangingMotions.Clear(); hoverTargets.Clear();
+            hangingMotions.Clear(); hoverTargets.Clear(); hoverOpeners.Clear();
         }
     }
 }
